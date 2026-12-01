@@ -244,6 +244,14 @@ class Rapport(Base):
 		self.assertIn('verif', msgs[0])
 		self.assertIn('clic', msgs[0])
 
+	def test_lien_a_clic_ou_plafond_non_joue_un_seul_message_par_besoin(self):
+		suite = org([{'from': 'impl', 'to': 'verif', 'click': 'after'}])
+		self.rapporte()
+		self.un_tour(suite)
+		self.rapporte()
+		self.un_tour(suite)
+		self.assertEqual(len(self.envois()), 1)
+
 	def test_plafond_atteint_ne_lance_rien_et_le_dit(self):
 		self.agents = [{'panelId': f'x{i}', 'state': 'running'} for i in range(4)]
 		self.rapporte()
@@ -293,7 +301,43 @@ class Rapport(Base):
 		self.assertNotIn('--model', sans)
 		self.assertTrue(any('modèle non appliqué' in t for t in self.journal()))
 
+	def test_pret_a_clore_attend_qu_aucun_agent_du_besoin_ne_tourne(self):
+		self.rows.append({'panelId': 'b1', 'title': '#n1 autre', 'type': 'terminal'})
+		with agence.tx() as st:
+			agence.find(st, 'needs', 'n1')['panels'].append('b1')
+		self.agents = [{'panelId': 'b1', 'state': 'running'}]
+		self.rapporte()
+		self.un_tour(org([]))
+		self.assertEqual(self.envois(), [])  # b1 tourne encore
+		self.un_tour(org([]))
+		self.assertEqual(self.envois(), [])
+		self.agents = [{'panelId': 'b1', 'state': 'finished'}]
+		self.un_tour(org([]))
+		prets = lambda: [m for m in self.envois() if 'prêt à clore' in m]  # b1 n'a pas rapporté : son « a fini » part aussi
+		self.assertEqual(len(prets()), 1)
+		self.un_tour(org([]))
+		self.assertEqual(len(prets()), 1)
+
+	def test_le_rapporteur_encore_en_tour_retarde_le_pret_a_clore(self):
+		self.agents = [{'panelId': 'a1', 'state': 'running'}]
+		self.rapporte()
+		self.un_tour(org([]))
+		self.assertEqual(self.envois(), [])
+		self.agents = [{'panelId': 'a1', 'state': 'finished'}]
+		self.un_tour(org([]))
+		self.assertEqual(len([m for m in self.envois() if 'prêt à clore' in m]), 1)
+
 	# ---- le réveil par « agent fini » ----
+
+	def test_un_agent_relance_apres_son_rapport_reveille_a_son_fini(self):
+		self.rapporte()
+		for etat in ('running', 'finished', 'running'):  # encore en tour au rapport, puis au repos, puis relancé
+			self.agents = [{'panelId': 'a1', 'state': etat, 'title': '#n1 impl'}]
+			self.un_tour(org([]))
+			self.assertEqual([m for m in self.envois() if 'a fini' in m], [], etat)
+		self.agents = [{'panelId': 'a1', 'state': 'finished', 'title': '#n1 impl'}]
+		self.un_tour(org([]))
+		self.assertEqual(len([m for m in self.envois() if 'a fini' in m]), 1)
 
 	def test_un_agent_qui_a_rapporte_ne_reveille_pas_l_orchestrateur(self):
 		self.agents = [{'panelId': 'a1', 'state': 'finished', 'title': '#n1 impl'}]

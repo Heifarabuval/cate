@@ -2720,6 +2720,13 @@ def tick(st, live, agents, gh, now, screens=None, panneaux=None, usage=None, mes
 			if bloque_sur_saisie(a):
 				blocked.append(p)
 				once(f"blocked:{p}:{n['id']}", orch, f"Agent {a.get('title') or p} bloqué (permission ou question) sur {n['id']}.")
+			etat = n.get('rapportes', {}).get(p)
+			if etat:  # rapporté : au repos d'abord, puis relancé (running) : son prochain « fini » réveille de nouveau
+				if a['state'] in ('running', 'waitingForInput'):
+					if etat == 'repos':
+						del n['rapportes'][p]
+				else:
+					n['rapportes'][p] = 'repos'
 			if a['state'] == 'finished' and not a_rapporte(st, n, p):
 				once(f"finished:{p}", orch, f"Agent {a.get('title') or p} a fini ({n['id']}) : lis son rapport, puis agence need done {n['id']} --evidence ...")
 		if seen:
@@ -2913,7 +2920,7 @@ def role_du_rapport(st, r, roles):
 	return next((c for c in (suffixe, role_du_titre(st, r['need'], r['panel'])) if c in roles), None)
 
 
-def rapports_tour(st, ecarts, orga):
+def rapports_tour(st, ecarts, orga, agents=()):
 	"""Tour du régisseur, sous le verrou : chaque rapport vérifié (ecarts : id -> motifs) sort de la file.
 	Écart ou statut bloque, ecart : une ligne au journal et un message court à l'orchestrateur. Conforme : une ligne au journal,
 	le panneau rattaché, puis les liens de l'orga (orga None : illisible) : poste suivant lancé une fois (marqueur `postes`),
@@ -2928,7 +2935,8 @@ def rapports_tour(st, ecarts, orga):
 		if n is None:
 			continue
 		nid, motifs = n['id'], ecarts[r['id']]
-		n.setdefault('rapportes', []).append(r['panel'])
+		if r['panel']:
+			n.setdefault('rapportes', {})[r['panel']] = 'attente'
 		if motifs or r['statut'] != 'ok':
 			dit = '; '.join(motifs) or r['preuve'][:150]
 			note(n, f"rapport {r['statut']} : {dit}", 'régisseur')
@@ -2939,6 +2947,21 @@ def rapports_tour(st, ecarts, orga):
 		if r['panel'] and r['panel'] not in n['panels']:
 			n['panels'].append(r['panel'])
 		effets += suite(st, n, r, orga)
+	return effets + prets_a_clore(st, agents)
+
+
+def prets_a_clore(st, agents):
+	"""« Prêt à clore », une seule fois par besoin, quand plus rien ne suit ET qu'aucun agent du besoin ne tourne (plein tour
+	ou attente de saisie) : le rapporteur lui-même a fini son tour, un autre poste peut encore travailler."""
+	actifs = {a['panelId'] for a in agents if a.get('state') in ('running', 'waitingForInput')}
+	effets = []
+	for n in st['needs']:
+		cle = f"pret:{n['id']}"
+		if n['status'] == 'open' and n.get('pretAClore') and cle not in st['notified'] and not actifs & set(n['panels']):
+			n['pretAClore'] = False
+			st['notified'] = sorted([*st['notified'], cle])
+			effets.append(('notify', st['panels'].get('orchestrator'),
+			               f"{n['id']} : besoin conforme, prêt à clore (agence need show {n['id']} ; confronte à l'acceptation, puis agence need done)."))
 	return effets
 
 
@@ -2970,11 +2993,11 @@ def suite(st, n, r, orga):
 		if cible and r['panel'] and cible != r['panel'] and cle not in n.setdefault('verifies', []):
 			n['verifies'].append(cle)
 			effets.append(('verifier', r['panel'], cible))
-	if restes:
+	cle = f"reste:{nid}:{','.join(restes)}"  # un seul message par besoin et par ensemble de liens en attente
+	if restes and cle not in st['notified']:
+		st['notified'] = sorted([*st['notified'], cle])
 		effets.append(('notify', orch, f"{nid} : rapport conforme ; à toi : {', '.join(restes)}."))
-	elif not engage and f'pret:{nid}' not in st['notified']:
-		st['notified'] = sorted([*st['notified'], f'pret:{nid}'])
-		effets.append(('notify', orch, f"{nid} : besoin conforme, prêt à clore (agence need show {nid} ; confronte à l'acceptation, puis agence need done)."))
+	n['pretAClore'] = not restes and not engage  # envoyé par prets_a_clore, quand plus aucun agent du besoin ne tourne
 	return effets
 
 
@@ -3524,7 +3547,7 @@ def un_tour():
 		st['pratiques'] = publier(pol)
 		effects = tick(st, set(rows), agents, gh, time.time(), screens, rows, usage, mesures)
 		apply(st, effects)
-		apply(st, rapports_tour(st, ecarts, orga))
+		apply(st, rapports_tour(st, ecarts, orga, agents))
 		fiches_tour(st)
 		orch = st['panels'].get('orchestrator')
 	for eff in effects:
