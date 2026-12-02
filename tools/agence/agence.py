@@ -9,6 +9,7 @@ la clé gitconfig agence.nom, sinon le premier mot de user.name, sinon « L'huma
   agence boot [--from ID]            par l'orchestrateur : régisseur + page de suivi, reliés
   agence need add|panel|pr|done|drop|list   add --done-when : conditions de fin séparées par une virgule (pr-merged:N, issue-closed:N, ci-green:N, tests-local, report), dérivées de la politique sans elle ; need pr ID N rattache la PR ; add --model <id> --effort <niveau> : réglages voulus, passés par l'orchestrateur à cate agent start ; le suivi montre ceux que cate agent list rend
   agence need log ID "<décision>"    journal daté du besoin ; need show ID le rend, boot rend celui des besoins ouverts
+  agence report ID --statut ok|bloque|ecart --sha SHA --pousse oui|non --preuve "<commande + résultat>" [--non-verifie "..."] [--fichiers a,b]  rapport de fin d'un agent (#n34) : le régisseur vérifie le SHA (HEAD du worktree), le push et la propreté du worktree, puis inscrit la ligne au journal du besoin et joue les liens de l'orga (poste suivant, relation verify, panneau rattaché) sans réveiller l'orchestrateur ; écart, blocage ou besoin prêt à clore : un seul message court
   agence draft new|edit|show|sent|drop  brouillons ; seul le bouton Envoyer de la page valide
   agence ask "question" --option "label|effet"... [--merge owner/repo#N]
   agence watch                       régisseur : boucle de suivi + pages (127.0.0.1:<port>)
@@ -175,7 +176,7 @@ def empty():
 	return {'repo': os.path.basename(root()), 'ghRepo': None, 'panels': {}, 'port': None, 'seq': 0,
 	        'needs': [], 'drafts': [], 'questions': [], 'notified': [], 'agentsActive': 0, 'agentsWaiting': 0, 'titles': {}, 'ponctuel': {},
 	        'orphanVus': {}, 'orphanGardes': [], 'humain': "L'humain", 'garde': None, 'pratiques': None,
-	        'backlog': None, 'lot': []}  # backlog : vue publiée pour le panneau agence ; lot : fiches cliquées qui attendent leur place
+	        'backlog': None, 'lot': [], 'rapports': []}  # rapports : `agence report` en attente du régisseur ; backlog : vue publiée pour le panneau agence ; lot : fiches cliquées qui attendent leur place
 
 
 def politique(agir=False, st=None):
@@ -2719,7 +2720,15 @@ def tick(st, live, agents, gh, now, screens=None, panneaux=None, usage=None, mes
 			if bloque_sur_saisie(a):
 				blocked.append(p)
 				once(f"blocked:{p}:{n['id']}", orch, f"Agent {a.get('title') or p} bloqué (permission ou question) sur {n['id']}.")
-			if a['state'] == 'finished':
+			rapportes = rapportes_de(n)
+			etat = rapportes.get(p)
+			if etat:  # rapporté : au repos d'abord, puis relancé (running) : son prochain « fini » réveille de nouveau
+				if a['state'] in ('running', 'waitingForInput'):
+					if etat == 'repos':
+						del rapportes[p]
+				else:
+					rapportes[p] = 'repos'
+			if a['state'] == 'finished' and not a_rapporte(st, n, p):
 				once(f"finished:{p}", orch, f"Agent {a.get('title') or p} a fini ({n['id']}) : lis son rapport, puis agence need done {n['id']} --evidence ...")
 		if seen:
 			n['agentBlocked'] = bool(blocked)
@@ -2820,6 +2829,246 @@ def forcable(snap, panel, nid):
 	return bool(a and a.get('state') == 'waitingForInput' and a.get('canReceivePrompt', True))
 
 
+# ---------- rapports de fin (#n34) ----------
+# `agence report` n'écrit que l'état. Le tour du régisseur lit git hors transaction (verifier_rapport), décide sur ces faits
+# (rapports_tour, sous le verrou) et joue les gestes après (run_after) : aucun jeton tant que le rapport est conforme.
+
+SHA_RE = re.compile(r'[0-9a-f]{7,40}')
+
+
+def cmd_report(a):
+	require_cate()
+	if a.statut not in ('ok', 'bloque', 'ecart'):
+		raise Refus('--statut : ok, bloque ou ecart')
+	if a.pousse not in ('oui', 'non'):
+		raise Refus('--pousse : oui ou non')
+	if not SHA_RE.fullmatch(a.sha):
+		raise Refus('--sha : le HEAD commité du worktree (7 à 40 caractères hexadécimaux)')
+	if not a.preuve.strip():
+		raise Refus('--preuve : la commande et son résultat')
+	code, top, _ = RUN(['git', 'rev-parse', '--show-toplevel'])
+	me = caller_panel()
+	with tx() as st:
+		if not st['port']:
+			raise Refus("régisseur non démarré : l'orchestrateur lance d'abord « agence boot » ; sinon, rapport en texte libre par cate agent send")
+		n = find(st, 'needs', a.id)
+		if n['status'] != 'open':
+			raise Refus(f"{a.id} est {n['status']} : rien à rapporter")
+		rid = new_id(st, 'r')
+		st['rapports'].append({
+			'id': rid, 'need': a.id, 'panel': me, 'cwd': top.strip() if code == 0 else None, 'statut': a.statut, 'sha': a.sha,
+			'pousse': a.pousse, 'preuve': ' '.join(a.preuve.split())[:2000], 'nonVerifie': (a.non_verifie or '').strip() or None,
+			'fichiers': [f.strip() for f in (a.fichiers or '').split(',') if f.strip()], 'ts': now_iso()})
+	print(rid)
+
+
+def verifier_rapport(st, r):
+	"""Écarts d'un rapport (liste vide : conforme). Lit git dans le worktree du rapporteur, hors transaction.
+	Le SHA doit être le HEAD du worktree ; poussé : il est sur origin/<branche du worktree> (la référence locale, mise à jour
+	par le push) ; le worktree est propre. Le répertoire doit être un worktree du besoin ou la racine (poste sans worktree)."""
+	cwd = r.get('cwd')
+	sains = {os.path.realpath(p) for p, _ in worktrees_du_besoin(r['need'])} | {os.path.realpath(root())}
+	if not cwd or os.path.realpath(cwd) not in sains:
+		return [f'répertoire hors des worktrees du besoin ({cwd})']
+
+	def git(*args):
+		return RUN(['git', '-C', cwd, *args])
+
+	code, plein, _ = git('rev-parse', '--verify', r['sha'] + '^{commit}')
+	if code != 0 or not plein.strip():
+		return [f"SHA inconnu dans {os.path.basename(cwd)} : {r['sha'][:12]}"]
+	plein = plein.strip()
+	ecarts = []
+	tete = git('rev-parse', 'HEAD')[1].strip()
+	if tete != plein:
+		ecarts.append(f'SHA {plein[:7]} différent du HEAD du worktree ({tete[:7]})')
+	if r['pousse'] == 'oui':
+		branche = git('rev-parse', '--abbrev-ref', 'HEAD')[1].strip()
+		if branche in ('', 'HEAD'):
+			ecarts.append('non poussé : worktree sans branche')
+		elif git('merge-base', '--is-ancestor', plein, f'origin/{branche}')[0] != 0:
+			ecarts.append(f'non poussé : {plein[:7]} absent de origin/{branche}')
+	code, sale, _ = git('status', '--porcelain')
+	if code != 0 or sale.strip():
+		ecarts.append('worktree sale' if code == 0 else 'git status illisible')
+	return ecarts
+
+
+def orga_lue():
+	"""L'orga du workspace, ou None si elle est invalide ou illisible : rien ne se lance alors (skill, étape 4)."""
+	try:
+		r = org_lire()
+	except (Env, Refus) as err:
+		log(f'orga illisible : {err}')
+		return None
+	return r if r.get('ok') else None
+
+
+def rapportes_de(n):
+	"""Panneaux ayant rapporté sur ce besoin : panneau -> attente | repos (l'état du premier commit les gardait en liste)."""
+	n['rapportes'] = dict.fromkeys(n['rapportes'], 'attente') if isinstance(n.get('rapportes'), list) else n.get('rapportes', {})
+	return n['rapportes']
+
+
+def a_rapporte(st, n, panel):
+	"""Le panneau a un rapport en attente ou traité sur ce besoin : son « fini » ne réveille pas l'orchestrateur."""
+	return panel in rapportes_de(n) or any(r['panel'] == panel and r['need'] == n['id'] for r in st['rapports'])
+
+
+def role_du_titre(st, nid, panel):
+	"""Rôle du titre « #<besoin> <rôle> » d'un panneau (convention du skill), ou None."""
+	m = re.match(rf'#{re.escape(nid)} (\S+)', (st['titles'] or {}).get(panel) or '')
+	return m and m.group(1)
+
+
+def role_du_rapport(st, r, roles):
+	"""Poste du rapporteur : suffixe de son worktree « <besoin>-<rôle> », sinon le rôle de son titre ; None hors orga."""
+	suffixe = os.path.basename(r.get('cwd') or '').removeprefix(r['need'] + '-')
+	return next((c for c in (suffixe, role_du_titre(st, r['need'], r['panel'])) if c in roles), None)
+
+
+def rapports_tour(st, ecarts, orga, agents=()):
+	"""Tour du régisseur, sous le verrou : chaque rapport vérifié (ecarts : id -> motifs) sort de la file.
+	Écart ou statut bloque, ecart : une ligne au journal et un message court à l'orchestrateur. Conforme : une ligne au journal,
+	le panneau rattaché, puis les liens de l'orga (orga None : illisible) : poste suivant lancé une fois (marqueur `postes`),
+	relation verify. L'orchestrateur n'est prévenu que d'un lien qui attend un clic ou un plafond, ou, une seule fois par besoin,
+	quand plus rien ne suit : « prêt à clore »."""
+	orch, effets = st['panels'].get('orchestrator'), []
+	for r in list(st['rapports']):
+		if r['id'] not in ecarts:
+			continue  # écrit pendant la lecture de git : au tour suivant
+		st['rapports'].remove(r)
+		n = next((x for x in st['needs'] if x['id'] == r['need'] and x['status'] == 'open'), None)
+		if n is None:
+			continue
+		nid, motifs = n['id'], ecarts[r['id']]
+		if r['panel']:
+			rapportes_de(n)[r['panel']] = 'attente'
+		if motifs or r['statut'] != 'ok':
+			n['pretAClore'] = False  # un écart ou un blocage annule le « prêt » posé par un rapport conforme plus tôt
+			dit = '; '.join(motifs) or r['preuve'][:150]
+			note(n, f"rapport {r['statut']} : {dit}", 'régisseur')
+			effets.append(('notify', orch, f"{nid} : " + (f"écart sur le rapport ({r['statut']}) : {dit}" if motifs else f"rapport {r['statut']} : {dit}")
+			               + f'. agence need show {nid}'))
+			continue
+		note(n, f"rapport conforme : HEAD {r['sha'][:7]}, poussé {r['pousse']}, worktree propre, preuve : {r['preuve'][:160]}", 'régisseur')
+		if r['panel'] and r['panel'] not in n['panels']:
+			n['panels'].append(r['panel'])
+		effets += suite(st, n, r, orga)
+	return effets + prets_a_clore(st, agents)
+
+
+def prets_a_clore(st, agents):
+	"""« Prêt à clore », une seule fois par besoin, quand plus rien ne suit ET qu'aucun agent du besoin ne tourne (plein tour
+	ou attente de saisie) : le rapporteur lui-même a fini son tour, un autre poste peut encore travailler."""
+	actifs = {a['panelId'] for a in agents if a.get('state') in ('running', 'waitingForInput')}
+	effets = []
+	for n in st['needs']:
+		cle = f"pret:{n['id']}"
+		if n['status'] == 'open' and n.get('pretAClore') and cle not in st['notified'] and not actifs & set(n['panels']):
+			n['pretAClore'] = False
+			st['notified'] = sorted([*st['notified'], cle])
+			effets.append(('notify', st['panels'].get('orchestrator'),
+			               f"{n['id']} : besoin conforme, prêt à clore (agence need show {n['id']} ; confronte à l'acceptation, puis agence need done)."))
+	return effets
+
+
+def suite(st, n, r, orga):
+	"""Effets d'un rapport conforme : liens `from -> to` de l'orga dont le régisseur est le seul juge (clic jamais)."""
+	nid, orch = n['id'], st['panels'].get('orchestrator')
+	if orga is None:
+		return [('notify', orch, f"{nid} : rapport conforme, orga illisible (agence org) : aucun poste lancé, à toi.")]
+	roles, role = orga['org']['roles'], role_du_rapport(st, r, orga['org']['roles'])
+	vivants, plafond_ = st['agentsActive'] + st['agentsWaiting'], min(plafond(st), orga.get('agents') or plafond(st))
+	deja, effets, restes, engage = n.setdefault('postes', []), [], [], False
+	for lien in (l for l in orga['org']['links'] if role and l['from'] == role):
+		to, verif = lien['to'], lien.get('verifiedBy')
+		if to in deja:
+			engage = True
+			continue
+		if lien['click'] != 'never':
+			restes.append(f"{to} (clic {CLICS[lien['click']]} : agence ask)")
+		elif vivants >= plafond_:
+			restes.append(f'{to} (plafond de {plafond_} agents atteint)')
+		else:
+			deja.append(to)
+			vivants += 1
+			engage = True
+			effets.append(('poste', r['panel'], {'need': nid, 'role': to, 'spec': roles[to], 'de': role, 'rapport': r, 'verifie': verif == to}))
+	for lien in (l for l in orga['org']['links'] if role and l['from'] == role and l.get('verifiedBy')):  # vérificateur déjà là : seulement relié
+		cible = next((p for p in n['panels'] if role_du_titre(st, nid, p) == lien['verifiedBy']), None)
+		cle = f"{r['panel']}>{cible}"
+		if cible and r['panel'] and cible != r['panel'] and cle not in n.setdefault('verifies', []):
+			n['verifies'].append(cle)
+			effets.append(('verifier', r['panel'], cible))
+	cle = f"reste:{nid}:{','.join(restes)}"  # un seul message par besoin et par ensemble de liens en attente
+	if restes and cle not in st['notified']:
+		st['notified'] = sorted([*st['notified'], cle])
+		effets.append(('notify', orch, f"{nid} : rapport conforme ; à toi : {', '.join(restes)}."))
+	n['pretAClore'] = not restes and not engage  # envoyé par prets_a_clore, quand plus aucun agent du besoin ne tourne
+	return effets
+
+
+def brief_poste(snap, n, arg):
+	"""Brief du poste lancé par le régisseur, tiré du besoin et du rapport précédent (même modèle que le skill orchestrateur)."""
+	import pratiques  # voir politique()
+	r, spec, nid, role = arg['rapport'], arg['spec'], n['id'], arg['role']
+	rapport = f"statut {r['statut']}, HEAD {r['sha'][:7]}, poussé {r['pousse']}, preuve : {r['preuve']}" \
+	          + (f", non vérifié : {r['nonVerifie']}" if r.get('nonVerifie') else '') \
+	          + (f", fichiers : {', '.join(r['fichiers'])}" if r.get('fichiers') else '')
+	return '\n'.join([
+		f"Tu es {spec.get('name') or role} pour le besoin #{nid} du projet {snap['repo']}. Tu tournes dans un terminal Cate.",
+		f"But : {spec.get('mission') or n['title']}. Test d'acceptation : {n.get('acceptance') or 'non précisé'}. Arrête-toi quand : {spec.get('done')}.",
+		f"Besoin : {n['title']}. Condition de fin : {n.get('doneWhen') or 'celle de la politique'}.",
+		f"Rapport précédent ({arg['de']}, SHA, push et worktree propre vérifiés par le régisseur) : {rapport}.",
+		pratiques.brief(politique(st=snap), nom()),
+		"Interdit aussi : lancer Playwright, Electron ou l'app Cate, ouvrir une fenêtre.",
+		f'D\'abord : `cate panel title "#{nid} {role}" --json` ; le panelId rendu est ton id (MOI).',
+		"Doute : `agence ask --from MOI ...`, n'invente pas. Texte à publier : `agence draft new --from MOI ...`.",
+		f'Fin : commit et push, worktree propre, puis `agence report {nid} --statut ok|bloque|ecart --sha <HEAD> --pousse oui|non '
+		'--preuve "<commande + résultat>" [--non-verifie "..."] [--fichiers "a,b"]`. Ne te relie jamais à l\'orchestrateur.', ''])
+
+
+def lancer_poste(de, arg, base=None):
+	"""Même commande que l'orchestrateur (skill, étape 3) : le panneau rendu est rattaché au besoin et enregistré comme lancé.
+	Refus ou délai : jamais rejoué, l'orchestrateur est prévenu (l'agent a souvent démarré quand même)."""
+	snap = load(state_file(base))
+	nid, role, spec = arg['need'], arg['role'], arg['spec']
+	orch = snap['panels'].get('orchestrator')
+	n = find(snap, 'needs', nid)
+	d = os.path.join(adir(base), 'briefs')
+	os.makedirs(d, exist_ok=True)
+	chemin = os.path.join(d, f'{nid}-{role}.md')
+	with open(chemin, 'w', encoding='utf-8') as f:
+		f.write(brief_poste(snap, n, arg))
+	args = ['agent', 'start', '--title', f'#{nid} {role}'] + (['--relation', 'trigger', '--link-from', orch] if orch else [])
+	if valeurs(snap)['livraison.mode'] == 'pr' and 'edit' in spec['tools']:  # skill : un agent qui modifie du code a son worktree
+		args += ['--new-worktree', f'{nid}-{role}']
+	prompt, options, sans = f'Lis en entier {chemin} et exécute-le.', ['--model', spec['model'], '--effort', spec['effort']], False
+	try:
+		try:
+			res = cate(*args, *options, prompt)
+		except Refus as err:
+			if 'no answer' in str(err) or not re.search(r'model|effort', str(err), re.I):
+				raise
+			res, sans = cate(*args, prompt), True  # l'app n'a pas l'option : sans elle, et noté (skill, étape 3)
+	except Refus as err:
+		with tx(base) as st:
+			note(find(st, 'needs', nid), f'lancement du poste {role} échoué : {err}', 'régisseur')
+		notify(orch, f"{nid} : rapport conforme, mais le lancement de {role} a échoué ({str(err)[:150]}). Vérifie cate agent list avant de le lancer toi-même.")
+		return
+	pid = (res or {}).get('panelId')
+	with tx(base) as st:
+		x = find(st, 'needs', nid)
+		if pid and pid not in x['panels']:
+			x['panels'].append(pid)
+		if pid:
+			launch(x, [pid])
+		note(x, f'poste {role} lancé par le régisseur (panneau {pid})' + (', modèle non appliqué' if sans else ''), 'régisseur')
+	if pid and arg['verifie']:
+		link(de, pid, 'verify')
+
+
 def run_after(effects, base=None):
 	"""Joue les effets hors transaction. Ferme sans --discard ; sur refus, un agent qui attend une saisie à cet instant
 	et que rien ne protège se ferme avec --discard ; le reste (plein tour, éditeur non enregistré) reste : closeFailed."""
@@ -2831,6 +3080,12 @@ def run_after(effects, base=None):
 			continue
 		if kind == 'notify':
 			notify(panel, arg)
+			continue
+		if kind == 'poste':
+			lancer_poste(panel, arg, base)
+			continue
+		if kind == 'verifier':
+			link(panel, arg, 'verify')
 			continue
 		if panel in snap['panels'].values():
 			continue
@@ -3288,6 +3543,8 @@ def un_tour():
 	usage = couts(mesures)
 	garde = hooks_statut()  # gardes du HOME courant, lus hors transaction ; le panneau affiche une bannière sauf « actif »
 	pol = politique(st=snap)  # invalide : neutre et erreur publiée, le tour continue
+	ecarts = {r['id']: verifier_rapport(snap, r) for r in snap['rapports']}  # git hors transaction
+	orga = orga_lue() if any(r['statut'] == 'ok' and not ecarts[r['id']] for r in snap['rapports']) else None  # node seulement si un lien peut jouer
 	with tx() as st:
 		st['titles'] = {p: r.get('title') or '' for p, r in rows.items()}
 		st['ghRepo'] = snap['ghRepo'] or st['ghRepo']
@@ -3298,6 +3555,7 @@ def un_tour():
 		st['pratiques'] = publier(pol)
 		effects = tick(st, set(rows), agents, gh, time.time(), screens, rows, usage, mesures)
 		apply(st, effects)
+		apply(st, rapports_tour(st, ecarts, orga, agents))
 		fiches_tour(st)
 		orch = st['panels'].get('orchestrator')
 	for eff in effects:
@@ -4591,6 +4849,16 @@ def parser():
 	q.add_argument('--unblocks')
 	q.add_argument('--from', dest='frm')
 	q.set_defaults(fn=cmd_ask)
+
+	rp = sub.add_parser('report', help="rapport de fin : le régisseur le vérifie (SHA, push, worktree propre) et ne réveille l'orchestrateur que sur un écart")
+	rp.add_argument('id', metavar='BESOIN')
+	rp.add_argument('--statut', required=True, help='ok, bloque ou ecart')
+	rp.add_argument('--sha', required=True, help="HEAD du worktree, commité")
+	rp.add_argument('--pousse', required=True, help='oui ou non : le SHA est sur la branche distante')
+	rp.add_argument('--preuve', required=True, help='commande + résultat')
+	rp.add_argument('--non-verifie', dest='non_verifie')
+	rp.add_argument('--fichiers', help='fichiers modifiés, séparés par une virgule')
+	rp.set_defaults(fn=cmd_report)
 
 	w = sub.add_parser('watch')
 	w.add_argument('--interval', type=int, default=30)
