@@ -327,6 +327,29 @@ class Rapport(Base):
 		self.un_tour(org([]))
 		self.assertEqual(len([m for m in self.envois() if 'prêt à clore' in m]), 1)
 
+	def test_un_ecart_apres_un_conforme_annule_le_pret_a_clore(self):
+		for statut in ('ecart', 'bloque'):
+			with self.subTest(statut):
+				self.agents = [{'panelId': 'a1', 'state': 'running'}]
+				self.rapporte()
+				self.un_tour(org([]))  # conforme : prêt, mais a1 tourne encore
+				self.rapporte(statut=statut)
+				self.un_tour(org([]))
+				self.agents = [{'panelId': 'a1', 'state': 'finished'}]
+				self.un_tour(org([]))
+				self.assertEqual([m for m in self.envois() if 'prêt à clore' in m], [])
+
+	def test_etat_ecrit_avec_rapportes_en_liste_reste_lisible(self):
+		with agence.tx() as st:
+			agence.find(st, 'needs', 'n1')['rapportes'] = ['a1']  # forme du premier commit
+		self.agents = [{'panelId': 'a1', 'state': 'finished', 'title': '#n1 impl'}]
+		self.un_tour(org([]))
+		self.assertEqual([m for m in self.envois() if 'a fini' in m], [])
+		self.rapporte()
+		self.un_tour(org([]))
+		self.un_tour(org([]))
+		self.assertEqual(agence.find(self.state(), 'needs', 'n1')['rapportes'], {'a1': 'repos'})
+
 	# ---- le réveil par « agent fini » ----
 
 	def test_un_agent_relance_apres_son_rapport_reveille_a_son_fini(self):

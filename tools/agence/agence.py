@@ -2720,13 +2720,14 @@ def tick(st, live, agents, gh, now, screens=None, panneaux=None, usage=None, mes
 			if bloque_sur_saisie(a):
 				blocked.append(p)
 				once(f"blocked:{p}:{n['id']}", orch, f"Agent {a.get('title') or p} bloqué (permission ou question) sur {n['id']}.")
-			etat = n.get('rapportes', {}).get(p)
+			rapportes = rapportes_de(n)
+			etat = rapportes.get(p)
 			if etat:  # rapporté : au repos d'abord, puis relancé (running) : son prochain « fini » réveille de nouveau
 				if a['state'] in ('running', 'waitingForInput'):
 					if etat == 'repos':
-						del n['rapportes'][p]
+						del rapportes[p]
 				else:
-					n['rapportes'][p] = 'repos'
+					rapportes[p] = 'repos'
 			if a['state'] == 'finished' and not a_rapporte(st, n, p):
 				once(f"finished:{p}", orch, f"Agent {a.get('title') or p} a fini ({n['id']}) : lis son rapport, puis agence need done {n['id']} --evidence ...")
 		if seen:
@@ -2903,9 +2904,15 @@ def orga_lue():
 	return r if r.get('ok') else None
 
 
+def rapportes_de(n):
+	"""Panneaux ayant rapporté sur ce besoin : panneau -> attente | repos (l'état du premier commit les gardait en liste)."""
+	n['rapportes'] = dict.fromkeys(n['rapportes'], 'attente') if isinstance(n.get('rapportes'), list) else n.get('rapportes', {})
+	return n['rapportes']
+
+
 def a_rapporte(st, n, panel):
 	"""Le panneau a un rapport en attente ou traité sur ce besoin : son « fini » ne réveille pas l'orchestrateur."""
-	return panel in n.get('rapportes', []) or any(r['panel'] == panel and r['need'] == n['id'] for r in st['rapports'])
+	return panel in rapportes_de(n) or any(r['panel'] == panel and r['need'] == n['id'] for r in st['rapports'])
 
 
 def role_du_titre(st, nid, panel):
@@ -2936,8 +2943,9 @@ def rapports_tour(st, ecarts, orga, agents=()):
 			continue
 		nid, motifs = n['id'], ecarts[r['id']]
 		if r['panel']:
-			n.setdefault('rapportes', {})[r['panel']] = 'attente'
+			rapportes_de(n)[r['panel']] = 'attente'
 		if motifs or r['statut'] != 'ok':
+			n['pretAClore'] = False  # un écart ou un blocage annule le « prêt » posé par un rapport conforme plus tôt
 			dit = '; '.join(motifs) or r['preuve'][:150]
 			note(n, f"rapport {r['statut']} : {dit}", 'régisseur')
 			effets.append(('notify', orch, f"{nid} : " + (f"écart sur le rapport ({r['statut']}) : {dit}" if motifs else f"rapport {r['statut']} : {dit}")
